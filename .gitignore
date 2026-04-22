@@ -1,0 +1,38 @@
+# R workspace
+
+.RData
+
+*.RData
+
+
+
+# R serialized objects
+
+*.rds
+
+*.RDS
+
+
+
+# R history / project
+
+.Rhistory
+
+.Rproj.user/
+
+
+
+# knitr / Quarto cache
+
+*_cache/
+
+*_files/
+
+
+
+# OS
+
+.DS_Store
+
+Thumbs.db
+

@@ -1,0 +1,1016 @@
+---
+title: "单细胞聚类分析"
+date: "`r Sys.Date()`"
+knitr:
+  opts_chunk:
+    comment: "#>"
+    collapse: true
+jupyter: ir
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-tools: true
+    html-math-method: katex
+    embed-resources: true
+    code-line-numbers: true
+  pdf:
+    documentclass: ctexart
+    toc: true
+    latex_engine: xelatex
+    keep_tex: true
+    number_sections: false
+    extra_dependencies: ["minted", "caption"]
+    fontsize: 12pt
+    linestretch: 1.25
+    include-in-header:
+      text: |
+        \usepackage{fontspec}
+        \usepackage{xeCJK}
+        \setmainfont{Times New Roman}
+        \setCJKmainfont{SimSun}
+        \setmonofont{Consolas}
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breaksymbolright=,commandchars=\\\{\}}
+        \usepackage[margin=1in]{geometry}
+        \usepackage{needspace}
+        \let\oldShaded\Shaded
+        \let\endoldShaded\endShaded
+        \renewenvironment{Shaded}{\needspace{5\baselineskip}\oldShaded}{\endoldShaded}
+        \usepackage{fancyhdr}
+        \pagestyle{fancy}
+        \fancyhf{}
+        \fancyfoot[C]{\thepage}
+        \renewcommand{\headrulewidth}{0pt}
+execute:
+  eval: false
+  echo: true
+  warning: false
+  message: false
+  cache: true
+  freeze: true
+---
+# metadata处理
+```{r}
+#=======
+#对于metadata的处理
+#=======
+
+library(dplyr)
+library(Seurat)
+library(tibble)
+meta <- seurat.obj@meta.data
+
+# 假设 metadata1 包含列: Sample, group, subtype 等
+# 且 OCCC.obj@meta.data 中有 orig.ident 可与 Sample 匹配
+
+# 1️⃣ 提取现有 meta 并合并新信息
+meta_new <- OCCC.obj@meta.data %>%
+  as_tibble(rownames = "cell") %>%
+  left_join(metadata1, by = c("orig.ident" = "Sample")) %>%
+  column_to_rownames("cell")
+
+# 2️⃣ 确保行顺序和 Seurat 对象一致
+meta_new <- meta_new[Cells(OCCC.obj), ]
+
+# 3️⃣ 使用 AddMetaData 安全更新
+OCCC.obj <- AddMetaData(
+  object = OCCC.obj,
+  metadata = meta_new[, setdiff(
+    colnames(meta_new),
+    colnames(OCCC.obj@meta.data)
+  )] # 只添加新列
+)
+
+
+OCCC.obj <- AddMetaData(OCCC.obj, metadata = meta_map[, c("group", "subtype")])
+
+```
+
+# 查看Seurat对象中每一步操作的参数设置
+```{r}
+# 1. 查看所有已记录的操作名称
+names(seurat.obj@commands)
+# > names(seurat.obj@commands)
+# [1] "NormalizeData.RNA"                "FindVariableFeatures.RNA"         "ScaleData.RNA"
+# [4] "RunPCA.RNA"                       "FindNeighbors.RNA.integrated.cca" "FindClusters"
+# [7] "RunUMAP.RNA.integrated.cca"       "RunTSNE"
+
+# 2. 查看一个特定操作的完整参数（例如 PCA）
+seurat.obj@commands$RunPCA.RNA@params
+
+seurat.obj@commands$FindClusters@call.string
+
+```
+
+# 1. 加载必要的R包和数据
+
+```{r}
+
+library(Seurat)
+library(ggplot2)
+install.packages("clustree")
+library(clustree)
+
+devtools::install_github("lcrawlab/recall")
+# presto并不是一个明确的依赖项，但安装 presto 会使 recall 更快
+# devtools::install_github("immunogenomics/presto")
+
+seurat.obj <- readRDS("data/seurat_filtered.rds")
+seurat.obj <- readRDS("data/1_OCCC_merged.rds")
+seurat.obj <- readRDS(
+  "e:/实验记录/OCCC_neoantigen/scRNAold/OCCC_tumorcell_filtercells.rds"
+)
+seurat.obj <- readRDS(
+  "e:/实验记录/OCCC_neoantigen/scRNAold/OCCC_tumorcell.rds"
+)
+```
+
+# 2. 标准化、PCA和多样本去批次
+
+
+
+| 函数 | 主要功能 | 结果保存位置 | 是否改变表达矩阵 | 说明 |
+|------|----------|--------------|------------------|------|
+
+|  |  |  |  |  |
+|---------------|---------------|---------------|---------------|---------------|
+| **NormalizeData()** | 归一化，每个细胞的 UMI 数标准化到同一水平（默认1e4），然后 log 转换 | `"RNA"` assay 的 `"data"` slot | ✅ 改变 `"data"` | 类似 `log1p(CPM)` |
+
+|  |  |  |  |  |
+|---------------|---------------|---------------|---------------|---------------|
+| **ScaleData()** | 对每个基因进行中心化（mean=0）和标准化（sd=1） | `"RNA"` assay 的 `"scale.data"` slot | ❌ 不改变原始表达值 | 用于 PCA、聚类等下游分析 |
+
+NormalizeData()：在细胞层面标准化表达量，防止测序深度差异。
+
+ScaleData()：在基因层面进行 Z-score 处理，让不同基因的表达量可比较。
+
+**每个样本还未整合（未去除批次效应）**时的标准化版本，包含：
+
+原始的 RNA assay（含 counts, data, scale.data） 每个样本的原始 PCA 降维结果 保留了批次效应信息（orig.ident 之间差异仍存在）
+
+可用于： 单样本 QC 检查 后续重新整合（避免重复标准化） 对比整合前后的聚类差异
+
+
+直接 CCA on PCA (IntegrateLayers)步骤RunPCA → IntegrateLayers (CCA on PCA) → integrated.cca核心机制在单个 Seurat 对象内部，利用原始 PCA 结果，通过 CCA 算法直接校正降维空间，生成一个新的低维表示 (integrated.cca)。数据输出没有生成一个新的、批次校正后的表达矩阵。只有校正后的降维结果（integrated.cca）。用途适用于弱批次效应，或整合同一 Seurat 对象中不同 Assay/Layer 的数据。通常认为其批次校正能力弱于锚点整合。
+
+
+
+## 2.1 IntegrateLayers去批次
+
+```{r}
+# v5需要 单对象多层（multi-layer）结构，用于 Seurat v5 新的 IntegrateLayers()
+# 分割
+seurat.obj[["RNA"]] <- split(seurat.obj[["RNA"]], f = seurat.obj$orig.ident)
+
+# #融合
+# seurat.obj = JoinLayers(seurat.obj)
+
+seurat.obj@assays$RNA@layers$data
+seurat.obj@assays$RNA@layers$counts
+seurat.obj@assays$RNA@layers$scale.data
+Assays(seurat.obj)
+
+
+```
+
+### 2.1.1 三步法+IntegrateLayers去批次
+
+```{r}
+
+#标准化
+#默认不对协变量回归
+#三步法2000个高变基因
+seurat.obj <- NormalizeData(seurat.obj)
+seurat.obj <- FindVariableFeatures(seurat.obj)
+seurat.obj <- ScaleData(seurat.obj, vars.to.regress = c("percent.mt"))
+
+
+#PCA
+seurat.obj <- RunPCA(seurat.obj, verbose = F)
+
+
+#===============
+# 整合
+# CCA（Canonical Correlation Analysis）会：
+# 查找多个样本之间相同的变化方向（shared signals）
+# 剔除批次独有的变化（batch-specific signals）
+# 拉近不同批次的同类细胞
+# 把只有一个 batch 里面才有的噪声压低
+# ⭐ integrated.cca 是一个“已矫正批次”的低维空间
+# ⭐ 用它运行 UMAP，就是画 批次整合后的图
+
+#CCA
+seurat.obj <- IntegrateLayers(
+  object = seurat.obj,
+  method = CCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.cca",
+  verbose = FALSE
+)
+
+#RPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = RPCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+
+#JointPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = JointPCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.JointPCA",
+  verbose = FALSE
+)
+
+#Harmony
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = HarmonyIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.harmony",
+  verbose = FALSE
+)
+
+# #FastMNN
+# Sys.setenv(LANGUAGE = "en")
+# pbmc <- IntegrateLayers(
+#   object = pbmc, method = FastMNNIntegration,
+#   orig.reduction = "pca", new.reduction = "integrated.mnn",
+#   verbose = FALSE)
+
+DefaultAssay(seurat.obj)
+Idents(seurat.obj)
+#将Layers融合
+seurat.obj = JoinLayers(seurat.obj)
+seurat.obj[["RNA"]] <- JoinLayers(seurat.obj[["RNA"]])
+
+# 保存原始对象
+saveRDS(seurat.obj, "datapreogressed/2_seurat.obj.integrated.precluster.rds")
+```
+
+### 2.1.2 SCT+IntegrateLayers去批次
+
+```{r}
+# SCT方法
+# 3000个高变基因
+seurat.obj <- SCTransform(seurat.obj, vars.to.regress = c("percent.mt"))
+
+#PCA
+seurat.obj <- RunPCA(seurat.obj, verbose = F)
+
+# 指定normalization.method = "SCT"
+#CCA
+seurat.obj <- IntegrateLayers(
+  object = seurat.obj,
+  method = CCAIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.cca",
+  verbose = FALSE
+)
+
+#RPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = RPCAIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+
+#Harmony
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = HarmonyIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.harmony",
+  verbose = FALSE
+)
+#
+#FastMNN
+# Sys.setenv(LANGUAGE = "en")
+# pbmc <- IntegrateLayers(
+#   object = pbmc, method = FastMNNIntegration,
+#   normalization.method = "SCT",new.reduction = "integrated.mnn",
+#   verbose = FALSE)
+
+DefaultAssay(seurat.obj)
+Idents(seurat.obj)
+#将Layers融合
+seurat.obj = JoinLayers(seurat.obj)
+seurat.obj[["RNA"]] <- JoinLayers(seurat.obj[["RNA"]])
+
+# 保存原始对象
+saveRDS(seurat.obj, "datapreogressed/2_seurat.obj.integrated.precluster.rds")
+
+```
+
+
+## 2.2 SplitObject+ IntegrateData去批次
+
+IntegrateData 输入：多个 Seurat 对象（不同 batch） 输出：一个整合后的 RNA assay（"integrated"）
+本质：跨批次 anchor-based 整合方法
+适用场景：批次效应较强的多样本整合
+预处理要求：每个 Seurat 对象需单独标准化（NormalizeData 或 SCTransform）
+
+
+```{r}
+# 1. Split
+seurat.list <- SplitObject(seurat.obj, split.by = "orig.ident")
+
+# 2. SCT for each sample (非常关键)
+seurat.list <- lapply(seurat.list, function(x) {
+  SCTransform(x, vars.to.regress = "percent.mt", verbose = FALSE)
+})
+
+# 3. Feature selection
+features <- SelectIntegrationFeatures(seurat.list)
+
+# 4. Prep
+seurat.list <- PrepSCTIntegration(
+  object.list = seurat.list,
+  anchor.features = features
+)
+
+# 5. Find anchors
+anchors <- FindIntegrationAnchors(
+  seurat.list,
+  normalization.method = "SCT",
+  anchor.features = features
+)
+
+# 6. Integrate
+seurat.integrated <- IntegrateData(
+  anchorset = anchors,
+  normalization.method = "SCT"
+)
+
+# 7. Important：set default assay
+DefaultAssay(seurat.integrated) <- "integrated"
+
+# 8. PCA
+seurat.integrated <- RunPCA(seurat.integrated, verbose = FALSE)
+
+
+```
+
+### 2.2.1 选择主成分数量
+
+```{r}
+
+# integrated.cca 不是传统的 PCA 结果，它没有肘部图（Elbow Plot）或方差解释百分比可以参考
+
+# 整合后PCA降维
+DefaultAssay(seurat.integrated) <- "integrated"
+seurat.integrated <- RunPCA(seurat.integrated)
+
+# reduction = "pca",
+seurat.integrated <- RunUMAP(seurat.integrated, dims = 1:30)
+seurat.integrated <- RunTSNE(seurat.integrated, dims = 1:30)
+
+
+stdev <- Seurat::Stdev(seurat.integrated, reduction = "pca")
+pct <- stdev / sum(stdev) * 100
+cumu <- cumsum(pct)
+pc_cumu_limit <- min(which(cumu > 98 & pct < 5), na.rm = TRUE)
+diff_pct <- pct[1:(length(pct) - 1)] - pct[2:length(pct)]
+pc_elbow_rule <- which(diff_pct > 0.1)[1] + 1
+if (is.na(pc_elbow_rule)) {
+  pc_elbow_rule <- length(pct)
+}
+pc.use <- min(pc_cumu_limit, pc_elbow_rule, na.rm = TRUE)
+
+print(paste("SCT 流程下，推荐使用的 PC 数量为:", pc.use))
+
+Seurat::ElbowPlot(seurat.integrated, ndims = length(stdev)) +
+  ggplot2::geom_vline(
+    xintercept = pc.use,
+    color = "red",
+    linetype = "dashed",
+    size = 1
+  ) +
+  ggplot2::labs(title = paste0("SCT 流程 PCA 肘点分析，推荐维度: ", pc.use))
+
+```
+
+
+
+# 3 聚类与降维可视化
+
+## 3.1 不同分辨率下的聚类比较
+```{r}
+
+#聚类与降维可视化
+#设置PC
+pcs = 1:30
+
+# 降维
+#======================
+# 运行 UMAP
+# UMAP 必须使用 FindNeighbors 时的 reduction 和 dims
+seurat.obj <- RunUMAP(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = 1:30,
+  reduction.name = "umap.cca"
+)
+# 运行 t-SNE
+seurat.obj <- RunTSNE(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = pcs,
+  reduction.name = "tsne.cca"
+)
+
+
+# 聚类
+#======================
+#resolution可能需要多次调整，根据细胞注释的情况
+
+# 1. 寻找最近邻居 (FindNeighbors)
+# 注意：dims = 1:30 是起始尝试值
+seurat.obj <- FindNeighbors(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = pcs
+)
+
+# graph.name = "RNA_nn" "RNA_snn"
+
+# 2. 聚类 (FindClusters)
+# resolution (分辨率) 影响聚类的细致程度，1.2 比较细致，可根据需求调整 (如 0.5 - 1.0)
+# FindClusters 依赖于 FindNeighbors 的结果，它不需要您再次指定降维方法 (reduction) 或维度 (dims)
+
+resolutions_to_test <- seq(0.6, 1.6, by = 0.2)
+
+# 确保 FindNeighbors 已经运行，且 reduction = "integrated.cca"
+# 如果之前没有运行，请先运行
+# seurat.obj <- FindNeighbors(seurat.obj, reduction = "integrated.cca", dims = 1:30)
+
+# 2. 一次性运行 FindClusters
+# 确保在运行 FindNeighbors 时使用了正确的 reduction 和 dims
+seurat.obj <- FindClusters(
+  seurat.obj,
+  resolution = resolutions_to_test, # 直接传入向量
+)
+
+# 3. 运行 clustree
+# 注意：FindClusters 自动生成的列名将是类似 "RNA_snn_res.0.6"
+clustree(
+  seurat.obj,
+  # 自动生成的列名前缀是 graph.name 的值 + "_res."
+  # prefix = "RNA_snn_res."
+)
+
+
+# 检查新的聚类结果列是否已添加
+print("已生成的新聚类结果列:")
+print(names(seurat.obj@meta.data)[grep(
+  "RNA_snn_res.",
+  names(seurat.obj@meta.data)
+)])
+
+# 可视化分辨率的结果
+plot_list <- list()
+
+for (res in resolutions_to_test) {
+  cluster_column <- paste0("RNA_snn_res.", res)
+
+  # 打印当前分辨率的聚类数量
+  cat(paste0(
+    "分辨率 ",
+    res,
+    ": 聚类数量 = ",
+    length(levels(seurat.obj@meta.data[[cluster_column]])),
+    "\n"
+  ))
+
+  # 生成 UMAP 图
+  p <- DimPlot(
+    seurat.obj,
+    reduction = "umap",
+    group.by = cluster_column,
+    label = TRUE,
+    repel = TRUE
+  ) +
+    ggtitle(paste("Resolution =", res))
+
+  plot_list[[as.character(res)]] <- p
+}
+
+# 使用 cowplot 或 patchwork 来并排显示图表
+# 假设您已安装 patchwork 包
+library(patchwork)
+
+combined_plot <- wrap_plots(plot_list, nrow = 2) # 或 ncol = 4, 看你的喜好
+
+pdf(file = "resolution_comparison.pdf", width = 20, height = 10)
+print(combined_plot)
+dev.off()
+
+
+```
+
+## 3.2 选择分辨率聚类结果降维展示
+
+```{r}
+
+# 不带 resolution 的 seurat_clusters → 指向你最后一个 resolution 的结果（默认）
+Idents(seurat.obj) <- seurat.obj$RNA_snn_res.1.2
+seurat.obj$seurat_clusters <- Idents(seurat.obj)
+
+str(seurat.obj$RNA_snn_res.1.6)
+
+# 按自然顺序排序
+seurat.obj$seurat_clusters <- factor(
+  seurat.obj$seurat_clusters,
+  levels = sort(as.numeric(levels(seurat.obj$seurat_clusters)))
+)
+Idents(seurat.obj) <- seurat.obj$seurat_clusters
+
+seurat.obj$seurat_clusters
+# 查看当前聚类结果的簇数量
+n_clusters <- length(levels(seurat.obj$seurat_clusters))
+print(paste("当前聚类结果有：", n_clusters, "个簇。"))
+
+#======================
+#可视化聚类结果
+
+# seurat.obj <- RunUMAP(seurat.obj, dims = 1:30, reduction = "pca")
+seurat.obj <- RunTSNE(seurat.obj, dims = 1:30, reduction = "pca")
+# pdf(file = "figures/prebatch_umap.pdf", width = 7, height = 6)
+# DimPlot(seurat.obj, reduction = "umap", group.by = "orig.ident")
+# dev.off()
+# pdf(file = "figures/prebatch_tsne.pdf", width = 7, height = 6)
+# DimPlot(seurat.obj, reduction = "tsne", group.by = "orig.ident")
+# dev.off()
+
+# Idents(seurat.obj)
+# 默认分组
+# group.by = "seurat_clusters"
+pdf(file = "figures/umap.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "umap.cca", label = T)
+# DimPlot(seurat.obj, reduction = "umap", label = T)
+dev.off()
+
+pdf(file = "figures/umap_orig.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "umap.cca", label = F, group.by = "orig.ident")
+DimPlot(seurat.obj, reduction = "umap", label = F, group.by = "orig.ident")
+DimPlot(seurat.obj, reduction = "tsne", label = T, group.by = "orig.ident")
+dev.off()
+
+pdf(file = "figures/tsne.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "tsne.cca", label = T)
+dev.off()
+
+pdf(file = "figures/tsne_orig.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "tsne.cca", label = F, group.by = "orig.ident")
+dev.off()
+# 观察：如果颜色（批次）在每个簇中均匀分散，则整合效果良好。
+# 如果 UMAP 图被单一颜色分割成几大块，则整合效果不佳。
+
+# 查看当前聚类结果的簇数量
+n_clusters <- length(levels(seurat.obj$seurat_clusters))
+print(paste("当前聚类结果有：", n_clusters, "个簇。"))
+
+# 查看每个簇的细胞数量分布
+table(seurat.obj$seurat_clusters)
+
+
+# 2. 可选：绘制柱状图，量化每个簇的批次分布
+table(seurat.obj$seurat_clusters, seurat.obj$orig.ident)
+# 转化成 ggplot 可视化的形式，更加直观
+prop.table(
+  table(seurat.obj$seurat_clusters, seurat.obj$orig.ident),
+  margin = 1
+) %>%
+  as.data.frame() %>%
+  ggplot(aes(x = Var1, y = Freq, fill = Var2)) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(x = "Cluster", y = "Proportion", fill = "Batch") +
+  ggtitle("各簇中批次的比例分布") +
+  theme_bw()
+
+# 观察：如果每个簇（x轴）的颜色（批次）分布接近，说明整合得很好。
+
+```
+
+
+```{r}
+# 保存聚类后的 Seurat 对象
+saveRDS(
+  seurat.obj,
+  "datapreogressed/2_seurat.obj.cluster.rds"
+)
+```
+
+
+## 3.3 recall
+
+```{r}
+library(recall)
+library(presto)
+library(future)
+
+# 确定你的机器有多少可用核心
+# max_cores <- future::availableCores()
+
+# 设定你想要使用的核心数，例如 8 个。
+# 建议不要使用全部核心，以免系统卡顿。
+num_cores_to_use <- 8
+
+# 设定并行策略为 'multisession' 或 'multicore'
+# 'multisession' 适用于所有操作系统；'multicore' 适用于 Linux/macOS
+plan("multisession", workers = num_cores_to_use)
+
+# 确认设置成功
+message(paste(
+  "Current future plan set to use",
+  future::nbrOfWorkers(),
+  "cores."
+))
+
+# 恢复
+plan("sequential")
+
+# FindClustersRecall替换FindClusters函数
+# recall
+seurat_recall <- FindClustersRecall(
+  seurat.obj,
+  resolution_start = 1.6,
+  reduction_percentage = 0.2,
+  num_clusters_start = 20,
+  dims = 1:30, # KNN使用的PCA维度
+  algorithm = "louvain"
+)
+
+# DimPlot 的默认降维通常是 UMAP
+p1 <- DimPlot(seurat.obj) + ggplot2::ggtitle(label = "Seurat cluster")
+p2 <- DimPlot(seurat_recall) + ggplot2::ggtitle(label = "Recall cluster")
+p1 + p2
+p1
+
+```
+
+# 4. 细胞注释
+
+## 4.1 选择最终的聚类结果列（例如：resolution = 1.6）
+
+```{r}
+
+# 4. 可选：删除其他分辨率的无用列（清理 meta.data）
+colnames(seurat.obj@meta.data)
+# 找到所有 resolution 列
+res_cols <- grep("_snn_res\\.", colnames(seurat.obj@meta.data), value = TRUE)
+
+# 要保留的分辨率（1.2）
+res_keep <- "RNA_snn_res.1.2" # 如果是 integrated_snn_res.1.2，请改成对应名字
+
+# 需要删除的列：全部 resolution - 保留的
+res_remove <- setdiff(res_cols, res_keep)
+
+# 删除
+seurat.obj@meta.data <- seurat.obj@meta.data[,
+  !colnames(seurat.obj@meta.data) %in% res_remove
+]
+
+
+```
+
+## 4.2 寻找标记基因
+
+```{r}
+# 确保使用 RNA Assay 的数据（默认 LogNormalize 或 SCT 的残留）
+DefaultAssay(seurat.obj) <- "RNA"
+
+
+# 运行 FindAllMarkers
+# 建议先运行一次，找出能区分大类的 Top Markers
+all_markers_final <- FindAllMarkers(
+  seurat.obj,
+  only.pos = TRUE,
+  min.pct = 0.25, # 至少在 25% 的细胞中表达
+  logfc.threshold = 0.25, # 对数倍数变化阈值
+  verbose = FALSE
+)
+
+# 保存结果
+write.csv(all_markers_final, "all_markers.csv", row.names = FALSE)
+
+#如果只输入一个ident，则与其他所有细胞进行比较
+# FindMarkers(seurat.obj, ident.1 = "1", ident.2 = "5")
+
+# 查看每个簇的 Top 5 标记基因，用于初始注释
+top10 <- all_markers_final %>%
+  group_by(cluster) %>%
+  slice_max(n = 10, order_by = avg_log2FC)
+
+print(top10)
+# 保存并打印
+write.csv(top10, "top10_markers.csv", row.names = FALSE)
+
+
+FeaturePlot(seurat.obj, features = c("MS4A1", "CD2", "NKG7", "LYZ"))
+
+
+DotPlot(
+  seurat.obj,
+  features = c(
+    'CD79A',
+    'MS4A1',
+    'CD19',
+    'CD3D',
+    'CD3E',
+    'CD3G',
+    'CD8A',
+    'CD8B',
+    'CD4',
+    'NKG7',
+    'KLRC1', #NK
+    'LYZ',
+    'CD14', #Monocyte
+    'CD163',
+    'APOE',
+    'SPP1',
+    'C1QA',
+    'MARCO',
+    'CD86', #Macrophage
+    'HLA-DPB1',
+    'CST3',
+    'HLA-DRB1',
+    'HLA-DQB1', #DC
+    'PECAM1',
+    'CLDN5',
+    'CD34',
+    'ANGPT2',
+    'VWF', #Endothelial cell
+    'DCN',
+    'OGN',
+    'COL1A1', #Fibroblast
+    'PDGFRB',
+    'MYC',
+    'TRPC6', #Other stromal cells
+    'KRT18',
+    'KRT19',
+    'EPCAM',
+    'CD24',
+    'PAX8',
+    'FOLR1', #Epithelial(Tumor) cell
+    'MMP2',
+    'MKI67',
+    'CDK1' #Proliferative
+  )
+) +
+  theme_bw() +
+  theme(
+    axis.title.x = element_text(
+      family = "Times",
+      size = 16,
+      color = "black",
+      vjust = -1
+    ), # 调整x轴标题
+    axis.title.y = element_text(
+      family = "Times",
+      size = 16,
+      color = "black",
+      angle = 90,
+      vjust = 1
+    ), # 调整y轴标题
+    legend.title = element_text(family = "Times", size = 14), # 调整标签标题
+    axis.text.x = element_text(
+      family = "Times",
+      size = 12,
+      color = "black",
+      angle = 90,
+      hjust = 1
+    ), # 调整x轴
+    axis.text.y = element_text(
+      family = "Times",
+      size = 12,
+      color = "black",
+      angle = 90,
+      hjust = 1
+    ) # 调整y轴
+  )
+
+```
+
+
+## 4.3 可视化
+
+```{r}
+# 定义常见细胞类型的标志性基因（精简版）
+key_markers <- c(
+  # T细胞
+  "CD3D",
+  "CD3E",
+  # B细胞
+  "CD79A",
+  "MS4A1",
+  # 髓系
+  "CD14",
+  "CD68",
+  # NK
+  "GNLY",
+  "NKG7",
+  # 上皮
+  "EPCAM",
+  "KRT8",
+  # 成纤维
+  "COL1A1",
+  "DCN",
+  # 内皮
+  "PECAM1",
+  "VWF"
+)
+
+# 只保留数据中存在的基因
+key_markers <- key_markers[key_markers %in% rownames(seurat_obj)]
+
+# 特征图
+p1 <- FeaturePlot(
+  seurat_obj,
+  features = key_markers,
+  ncol = 4
+)
+ggsave("key_markers_featureplot.pdf", p1, width = 16, height = 12)
+
+# 点图（最直观）
+p2 <- DotPlot(seurat_obj, features = key_markers) +
+  coord_flip() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("key_markers_dotplot.pdf", p2, width = 10, height = 8)
+
+# 小提琴图
+p3 <- VlnPlot(
+  seurat_obj,
+  features = key_markers[1:min(6, length(key_markers))],
+  ncol = 3
+)
+ggsave("key_markers_violin.pdf", p3, width = 12, height = 8)
+
+```
+
+## 4.4 手动注释
+
+```{r}
+# 示例注释（根据你的数据修改）
+cluster_annotation <- c(
+  "0" = "CD4+ T cells", # 如果看到CD3D, CD4
+  "1" = "CD8+ T cells", # 如果看到CD3D, CD8A
+  "2" = "B cells", # 如果看到CD79A, MS4A1
+  "3" = "Monocytes", # 如果看到CD14, LYZ
+  "4" = "NK cells", # 如果看到GNLY, NKG7
+  "5" = "Epithelial", # 如果看到EPCAM
+  "6" = "Fibroblasts", # 如果看到COL1A1
+  "7" = "Unknown" # 实在看不出来就先标Unknown
+)
+
+# 应用注释
+seurat_obj$celltype <- cluster_annotation[as.character(
+  seurat_obj$seurat_clusters
+)]
+
+# 统计
+cat("\n细胞类型统计:\n")
+print(table(seurat_obj$celltype))
+
+# ----------------------------------------
+# 步骤5: 验证和保存（2分钟）
+# ----------------------------------------
+
+# UMAP可视化
+p4 <- DimPlot(
+  seurat_obj,
+  group.by = "celltype",
+  label = TRUE,
+  label.size = 5,
+  repel = TRUE
+) +
+  ggtitle("Cell Type Annotation")
+
+ggsave("celltype_umap.pdf", p4, width = 10, height = 8)
+
+# 分面显示
+p5 <- DimPlot(
+  seurat_obj,
+  group.by = "celltype",
+  split.by = "celltype",
+  ncol = 4
+) +
+  NoLegend()
+
+ggsave("celltype_split_umap.pdf", p5, width = 16, height = 12)
+
+# 保存注释后的对象
+saveRDS(seurat_obj, "seurat_annotated.rds")
+
+# 保存注释信息
+annotation_info <- data.frame(
+  Cluster = names(cluster_annotation),
+  CellType = cluster_annotation,
+  n_cells = as.numeric(table(seurat_obj$seurat_clusters)[names(
+    cluster_annotation
+  )])
+)
+write.csv(annotation_info, "annotation_summary.csv", row.names = FALSE)
+
+```
+
+## 4.5 自动注释
+
+```{r}
+# 方法1: SingleR（如果有参考数据集）
+if (FALSE) {
+  # 改为TRUE启用
+  library(SingleR)
+  library(celldex)
+
+  # 使用内置参考数据
+  ref <- celldex::HumanPrimaryCellAtlasData()
+
+  # 自动注释
+  pred <- SingleR(
+    test = GetAssayData(seurat_obj),
+    ref = ref,
+    labels = ref$label.main
+  )
+
+  seurat_obj$SingleR_annotation <- pred$labels
+
+  # 比较你的注释和SingleR的注释
+  comparison <- table(
+    Manual = seurat_obj$celltype,
+    SingleR = seurat_obj$SingleR_annotation
+  )
+  print(comparison)
+}
+```
+
+
+## 4.6 检查cluster
+
+```{r}
+# 如果某些cluster不确定，可以更细致地查看
+examine_cluster <- function(seurat_obj, cluster_id, n_genes = 20) {
+  cat(sprintf("\n=== 检查 Cluster %s ===\n", cluster_id))
+
+  # Top基因
+  top_genes <- markers %>%
+    filter(cluster == cluster_id) %>%
+    arrange(desc(avg_log2FC)) %>%
+    head(n_genes)
+
+  cat("\nTop差异表达基因:\n")
+  print(top_genes %>% select(gene, avg_log2FC, pct.1, pct.2, p_val_adj))
+
+  # 可视化
+  if (nrow(top_genes) >= 6) {
+    genes_to_plot <- top_genes$gene[1:6]
+
+    p <- FeaturePlot(
+      seurat_obj,
+      features = genes_to_plot,
+      ncol = 3
+    )
+
+    print(p)
+  }
+
+  # 细胞数
+  n_cells <- sum(seurat_obj$seurat_clusters == cluster_id)
+  cat(sprintf("\n细胞数: %d\n", n_cells))
+
+  return(top_genes)
+}
+
+# 使用示例：
+# examine_cluster(seurat_obj, "3")  # 查看cluster 3
+```
+
+```{r}
+head(seurat.obj$Marker1)
+markers_to_plot <- unique(as.character(seurat.obj$Marker1))
+markers_to_plot <- markers_to_plot[!is.na(markers_to_plot)] # 去除 NA
+
+markers_to_plot <- c(
+  "EPCAM",
+  "HLA-DRA",
+  "MKI67",
+  "CD163",
+  "VWF",
+  "CD86",
+  "COL1A2"
+)
+DotPlot(seurat.obj, features = markers_to_plot) +
+  RotatedAxis() +
+  ggtitle("Expression of genes from 'Marker1' column")
+```

@@ -1,0 +1,109 @@
+---
+jupyter: ir
+---
+
+```{python}
+
+# 加载包
+library(Seurat)
+library(dplyr)
+```
+
+```{python}
+
+# 定义输入输出路径
+input_dir <- "/home/E/hsl/linp/Ovral/0.data/1.data"
+qc_dir <- "/home/E/hsl/linp/Ovral/0.data/2.qc"
+files <- list.files(input_dir, full.names = TRUE)
+```
+
+project = sample_name是在seurat.obj@meta.data 里添加一列叫 orig.ident，其值就是 sample_name
+
+RenameCells(seurat.obj, add.cell.id = sample_name)是在每个细胞名加前缀，防止重复
+
+```{python}
+# ----------------------------
+# Step 1. 读取第一个样本
+# ----------------------------
+sample_name <- basename(files[1])
+seurat.data <- Read10X(files[1])
+
+seurat.obj <- CreateSeuratObject(
+  counts = seurat.data,
+  project = sample_name,
+  min.cells = 3,
+  min.features = 200
+)
+
+seurat.obj <- RenameCells(seurat.obj, add.cell.id = sample_name)
+
+# 计算质控指标
+seurat.obj[["percent.mt"]] <- PercentageFeatureSet(seurat.obj, pattern = "^MT-")
+seurat.obj[["percent.ribo"]] <- PercentageFeatureSet(seurat.obj, pattern = "^RP[SL]")
+
+HB.genes <- c("HBA1","HBA2","HBB","HBD","HBE1","HBG1","HBG2","HBM","HBQ1","HBZ")
+HB.genes <- intersect(HB.genes, rownames(seurat.obj))
+seurat.obj[["percent.HB"]] <- PercentageFeatureSet(seurat.obj, features = HB.genes)
+
+# QC 可视化
+pdf(file.path(qc_dir, paste0(sample_name, "_QC.pdf")), width = 10, height = 6)
+VlnPlot(seurat.obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt","percent.ribo","percent.HB"), ncol = 5, pt.size = 0.01)
+FeatureScatter(seurat.obj, feature1 = "nCount_RNA", feature2 = "percent.mt")
+dev.off()
+
+# 筛选低质量细胞
+seurat.obj <- subset(
+  seurat.obj,
+  subset = nFeature_RNA >= quantile(seurat.obj$nFeature_RNA, 0.05) &
+           nFeature_RNA <= quantile(seurat.obj$nFeature_RNA, 0.95) &
+           percent.mt <= quantile(seurat.obj$percent.mt, 0.95)
+)
+```
+
+```{python}
+# ----------------------------
+# Step 2. 循环读取剩余样本并合并
+# ----------------------------
+for (i in 2:length(files)) {
+  sample_name <- basename(files[i])
+  message("Processing sample: ", sample_name)
+
+  seurat.data_ <- Read10X(files[i])
+  seurat.obj_ <- CreateSeuratObject(
+    counts = seurat.data_,
+    project = sample_name,
+    min.cells = 3,
+    min.features = 200
+  )
+
+  seurat.obj <- RenameCells(seurat.obj, add.cell.id = sample_name)
+
+  # 计算质控指标
+  seurat.obj_[["percent.mt"]] <- PercentageFeatureSet(seurat.obj_, pattern = "^MT-")
+  seurat.obj_[["percent.ribo"]] <- PercentageFeatureSet(seurat.obj_, pattern = "^RP[SL]")
+  HB.genes <- intersect(HB.genes, rownames(seurat.obj_))
+  seurat.obj_[["percent.HB"]] <- PercentageFeatureSet(seurat.obj_, features = HB.genes)
+
+  # QC图
+  pdf(file.path(qc_dir, paste0(sample_name, "_QC.pdf")), width = 10, height = 6)
+  VlnPlot(seurat.obj_, features = c("nFeature_RNA", "nCount_RNA", "percent.mt","percent.ribo","percent.HB"), ncol = 5, pt.size = 0.01)
+  FeatureScatter(seurat.obj_, feature1 = "nCount_RNA", feature2 = "percent.mt")
+  dev.off()
+
+  # 筛选
+  seurat.obj_ <- subset(
+    seurat.obj_,
+    subset = nFeature_RNA >= quantile(seurat.obj_$nFeature_RNA, 0.05) &
+             nFeature_RNA <= quantile(seurat.obj_$nFeature_RNA, 0.95) &
+             percent.mt <= quantile(seurat.obj_$percent.mt, 0.95)
+  )
+
+  # 合并
+  seurat.obj <- merge(seurat.obj, y = seurat.obj_, project = "Ovral")
+}
+```
+
+```{python}
+saveRDS(seurat.obj, file = "/home/E/hsl/linp/Ovral/OCCC_merged.rds")
+```
+

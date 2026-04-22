@@ -1,0 +1,1663 @@
+---
+title: "单细胞聚类分析"
+date: "`r Sys.Date()`"
+knitr:
+  opts_chunk:
+    comment: "#>"
+    collapse: true
+jupyter: ir
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-tools: true
+    html-math-method: katex
+    embed-resources: true
+    code-line-numbers: true
+  pdf:
+    documentclass: ctexart
+    toc: true
+    latex_engine: xelatex
+    keep_tex: true
+    number_sections: false
+    extra_dependencies: ["minted", "caption"]
+    fontsize: 12pt
+    linestretch: 1.25
+    include-in-header:
+      text: |
+        \usepackage{fontspec}
+        \usepackage{xeCJK}
+        \setmainfont{Times New Roman}
+        \setCJKmainfont{SimSun}
+        \setmonofont{Consolas}
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breaksymbolright=,commandchars=\\\{\}}
+        \usepackage[margin=1in]{geometry}
+        \usepackage{needspace}
+        \let\oldShaded\Shaded
+        \let\endoldShaded\endShaded
+        \renewenvironment{Shaded}{\needspace{5\baselineskip}\oldShaded}{\endoldShaded}
+        \usepackage{fancyhdr}
+        \pagestyle{fancy}
+        \fancyhf{}
+        \fancyfoot[C]{\thepage}
+        \renewcommand{\headrulewidth}{0pt}
+execute:
+  eval: false
+  echo: true
+  warning: false
+  message: false
+  cache: true
+  freeze: true
+---
+# metadata新增
+```{r}
+#=======
+#对于metadata的处理
+#=======
+
+library(dplyr)
+library(Seurat)
+library(tibble)
+meta <- seurat.obj@meta.data
+
+# 假设 metadata1 包含列: Sample, group, subtype 等
+# 且 OCCC.obj@meta.data 中有 orig.ident 可与 Sample 匹配
+
+# 1️⃣ 提取现有 meta 并合并新信息
+meta_new <- OCCC.obj@meta.data %>%
+  as_tibble(rownames = "cell") %>%
+  left_join(metadata1, by = c("orig.ident" = "Sample")) %>%
+  column_to_rownames("cell")
+
+# 2️⃣ 确保行顺序和 Seurat 对象一致
+meta_new <- meta_new[Cells(OCCC.obj), ]
+
+# 3️⃣ 使用 AddMetaData 安全更新
+OCCC.obj <- AddMetaData(
+  object = OCCC.obj,
+  metadata = meta_new[, setdiff(
+    colnames(meta_new),
+    colnames(OCCC.obj@meta.data)
+  )] # 只添加新列
+)
+
+
+OCCC.obj <- AddMetaData(OCCC.obj, metadata = meta_map[, c("group", "subtype")])
+```
+
+
+# metadata删除
+
+```{r}
+# 确定需要移除的旧聚类/注释列
+# 这些列是基于完整数据集计算的，对T细胞子集而言是冗余或错误的。
+cols_to_remove <- c("RNA_snn_res.1.2")
+
+# 检查哪些列确实存在于 meta.data 中 (以防万一)
+existing_cols <- colnames(seurat.obj2@meta.data)
+cols_to_delete <- intersect(cols_to_remove, existing_cols)
+
+# 从 meta.data 中删除这些列
+seurat.obj2@meta.data <- seurat.obj2@meta.data[,
+  !(existing_cols %in% cols_to_delete)
+]
+```
+
+
+# 查看Seurat对象中每一步操作的参数设置
+```{r}
+# 1. 查看所有已记录的操作名称
+names(seurat.obj@commands)
+# > names(seurat.obj@commands)
+# [1] "NormalizeData.RNA"                "FindVariableFeatures.RNA"         "ScaleData.RNA"
+# [4] "RunPCA.RNA"                       "FindNeighbors.RNA.integrated.cca" "FindClusters"
+# [7] "RunUMAP.RNA.integrated.cca"       "RunTSNE"
+
+# 2. 查看一个特定操作的完整参数（例如 PCA）
+seurat.obj@commands$RunPCA.RNA@params
+
+seurat.obj@commands$FindClusters@call.string
+```
+
+# 1. 加载必要的R包和数据
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(clustree)
+packageVersion("Seurat")
+pak::pak("mengxu98/scop")
+pak::pak("local::e:/somedownloads/scop-main.zip")
+devtools::install_github("lcrawlab/recall")
+remotes::install_local(
+  "e:/somedownloads/scop-main (1).zip",
+  dependencies = FALSE
+)
+
+
+# presto并不是一个明确的依赖项，但安装 presto 会使 recall 更快
+# devtools::install_github("immunogenomics/presto")
+
+seurat.obj <- readRDS("data/seurat_filtered.rds")
+seurat.obj <- readRDS("data/1_OCCC_merged.rds")
+seurat.obj <- readRDS(
+  "e:/实验记录/OCCC_neoantigen/scRNAold/OCCC_tumorcell_filtercells.rds"
+)
+
+#=======
+seurat.obj <- readRDS(
+  "e:/实验记录/OCCC_neoantigen/scRNAold/OCCC.intergrated_re_anno.rds"
+)
+
+
+seurat.obj <- readRDS("dataprogressed/2_seurat.obj.integrated.precluster.rds")
+seurat.obj$CellType2
+Tcells <- subset(
+  seurat.obj,
+  subset = CellType2 %in% c("T cells")
+)
+Macrophage <- subset(
+  seurat.obj,
+  subset = CellType2 %in% c("Macrophage")
+)
+dim(Tcells)
+seurat.obj <- Macrophage
+rm(plots)
+save.image("scRNA_cluster_analysis.RData")
+load("scRNA_cluster_analysis.RData")
+
+saveRDS(seurat.obj2, "dataprogressed/name.rds")
+```
+
+# 2. 标准化、PCA和多样本去批次
+
+
+
+| 函数 | 主要功能 | 结果保存位置 | 是否改变表达矩阵 | 说明 |
+|------|----------|--------------|------------------|------|
+
+|  |  |  |  |  |
+|---------------|---------------|---------------|---------------|---------------|
+| **NormalizeData()** | 归一化，每个细胞的 UMI 数标准化到同一水平（默认1e4），然后 log 转换 | `"RNA"` assay 的 `"data"` slot | ✅ 改变 `"data"` | 类似 `log1p(CPM)` |
+
+|  |  |  |  |  |
+|---------------|---------------|---------------|---------------|---------------|
+| **ScaleData()** | 对每个基因进行中心化（mean=0）和标准化（sd=1） | `"RNA"` assay 的 `"scale.data"` slot | ❌ 不改变原始表达值 | 用于 PCA、聚类等下游分析 |
+
+NormalizeData()：在细胞层面标准化表达量，防止测序深度差异。
+
+ScaleData()：在基因层面进行 Z-score 处理，让不同基因的表达量可比较。
+
+**每个样本还未整合（未去除批次效应）**时的标准化版本，包含：
+
+原始的 RNA assay（含 counts, data, scale.data） 每个样本的原始 PCA 降维结果 保留了批次效应信息（orig.ident 之间差异仍存在）
+
+可用于： 单样本 QC 检查 后续重新整合（避免重复标准化） 对比整合前后的聚类差异
+
+
+直接 CCA on PCA (IntegrateLayers)步骤RunPCA → IntegrateLayers (CCA on PCA) → integrated.cca核心机制在单个 Seurat 对象内部，利用原始 PCA 结果，通过 CCA 算法直接校正降维空间，生成一个新的低维表示 (integrated.cca)。数据输出没有生成一个新的、批次校正后的表达矩阵。只有校正后的降维结果（integrated.cca）。用途适用于弱批次效应，或整合同一 Seurat 对象中不同 Assay/Layer 的数据。通常认为其批次校正能力弱于锚点整合。
+
+
+
+## 2.1 IntegrateLayers去批次
+
+```{r}
+# v5需要 单对象多层（multi-layer）结构，用于 Seurat v5 新的 IntegrateLayers()
+# 分割
+seurat.obj[["RNA"]] <- split(seurat.obj[["RNA"]], f = seurat.obj$orig.ident)
+
+# #融合
+# seurat.obj = JoinLayers(seurat.obj)
+
+seurat.obj@assays$RNA@layers$data
+seurat.obj@assays$RNA@layers$counts
+seurat.obj@assays$RNA@layers$scale.data
+Assays(seurat.obj)
+```
+
+### 2.1.1 三步法+IntegrateLayers去批次
+
+```{r}
+#标准化
+#默认不对协变量回归
+#三步法2000个高变基因
+seurat.obj <- NormalizeData(seurat.obj)
+seurat.obj <- FindVariableFeatures(seurat.obj)
+seurat.obj <- ScaleData(seurat.obj, vars.to.regress = c("percent.mt"))
+
+
+#PCA
+seurat.obj <- RunPCA(seurat.obj, verbose = F)
+ElbowPlot(seurat.obj)
+
+stdev <- Seurat::Stdev(seurat.obj, reduction = "pca")
+pct <- stdev / sum(stdev) * 100
+cumu <- cumsum(pct)
+pc_cumu_limit <- min(which(cumu > 98 & pct < 5), na.rm = TRUE)
+diff_pct <- pct[1:(length(pct) - 1)] - pct[2:length(pct)]
+pc_elbow_rule <- which(diff_pct > 0.1)[1] + 1
+if (is.na(pc_elbow_rule)) {
+  pc_elbow_rule <- length(pct)
+}
+pc.use <- min(pc_cumu_limit, pc_elbow_rule, na.rm = TRUE)
+pc.use
+
+
+counts <- table(seurat.obj$orig.ident)
+bad.samples <- names(counts[counts < 30])
+
+bad.samples
+# 查看是哪些
+seurat.obj2 <- seurat.obj
+# 删除这些样本
+seurat.obj <- subset(seurat.obj, subset = !(orig.ident %in% bad.samples))
+subset(seurat.obj, subset = !(orig.ident %in% bad.samples))
+seurat.obj2 <- subset(seurat.obj, subset = !(`orig.ident` %in% bad.samples))
+colnames(seurat.obj@meta.data)
+bad.samples
+names(seurat.obj@assays$RNA@layers)
+# 筛选出需要保留的细胞名称
+cells.to.keep <- rownames(seurat.obj@meta.data)[
+  !(seurat.obj@meta.data$orig.ident %in% bad.samples)
+]
+# 使用 Cells() 方法进行子集操作
+seurat.obj2 <- subset(seurat.obj, cells = cells.to.keep)
+
+#===============
+# 整合
+# CCA（Canonical Correlation Analysis）会：
+# 查找多个样本之间相同的变化方向（shared signals）
+# 剔除批次独有的变化（batch-specific signals）
+# 拉近不同批次的同类细胞
+# 把只有一个 batch 里面才有的噪声压低
+# ⭐ integrated.cca 是一个“已矫正批次”的低维空间
+# ⭐ 用它运行 UMAP，就是画 批次整合后的图
+
+#CCA
+seurat.obj2 <- IntegrateLayers(
+  object = seurat.obj2,
+  method = CCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.cca",
+  # ⬇️ 新增或修改 k.weight 参数 ⬇️
+  k.weight = 30,
+  verbose = FALSE
+)
+
+seurat.obj[["RNA"]]
+names(seurat.obj@assays$RNA@layers)
+table(seurat.obj$orig.ident)
+# Tcell
+#  O150115  O150210  O180091  O180184  O180199  O190081  O190154  O190188  O200277 OT210125 OT220039 OT220106
+#     1064       40       50       10      362      186     2416       87        5       34       72       80
+# OT220249
+#      196
+
+#RPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = RPCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+
+#JointPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = JointPCAIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.JointPCA",
+  verbose = FALSE
+)
+
+#Harmony
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = HarmonyIntegration,
+  orig.reduction = "pca",
+  new.reduction = "integrated.harmony",
+  verbose = FALSE
+)
+
+# #FastMNN
+# Sys.setenv(LANGUAGE = "en")
+# pbmc <- IntegrateLayers(
+#   object = pbmc, method = FastMNNIntegration,
+#   orig.reduction = "pca", new.reduction = "integrated.mnn",
+#   verbose = FALSE)
+
+DefaultAssay(seurat.obj)
+Idents(seurat.obj)
+#将Layers融合
+seurat.obj = JoinLayers(seurat.obj)
+seurat.obj2[["RNA"]] <- JoinLayers(seurat.obj2[["RNA"]])
+
+# 保存原始对象
+saveRDS(seurat.obj2, "dataprogressed/2_seurat.obj.integrated.precluster.rds")
+```
+
+### 2.1.2 SCT+IntegrateLayers去批次
+
+```{r}
+# SCT方法
+# 3000个高变基因
+seurat.obj <- SCTransform(seurat.obj, vars.to.regress = c("percent.mt"))
+
+#PCA
+seurat.obj <- RunPCA(seurat.obj, verbose = F)
+
+# 指定normalization.method = "SCT"
+#CCA
+seurat.obj <- IntegrateLayers(
+  object = seurat.obj,
+  method = CCAIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.cca",
+  verbose = FALSE
+)
+
+#RPCA
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = RPCAIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.rpca",
+  verbose = FALSE
+)
+
+#Harmony
+pbmc <- IntegrateLayers(
+  object = pbmc,
+  method = HarmonyIntegration,
+  normalization.method = "SCT",
+  orig.reduction = "pca",
+  new.reduction = "integrated.harmony",
+  verbose = FALSE
+)
+#
+#FastMNN
+# Sys.setenv(LANGUAGE = "en")
+# pbmc <- IntegrateLayers(
+#   object = pbmc, method = FastMNNIntegration,
+#   normalization.method = "SCT",new.reduction = "integrated.mnn",
+#   verbose = FALSE)
+
+DefaultAssay(seurat.obj)
+Idents(seurat.obj)
+#将Layers融合
+seurat.obj = JoinLayers(seurat.obj)
+seurat.obj[["RNA"]] <- JoinLayers(seurat.obj[["RNA"]])
+
+# 保存原始对象
+saveRDS(seurat.obj, "dataprogressed/2_mac_seurat.obj.integrated.precluster.rds")
+```
+
+
+## 2.2 SplitObject+ IntegrateData去批次
+
+IntegrateData 输入：多个 Seurat 对象（不同 batch） 输出：一个整合后的 RNA assay（"integrated"）
+本质：跨批次 anchor-based 整合方法
+适用场景：批次效应较强的多样本整合
+预处理要求：每个 Seurat 对象需单独标准化（NormalizeData 或 SCTransform）
+
+
+```{r}
+# 1. Split
+seurat.list <- SplitObject(seurat.obj, split.by = "orig.ident")
+
+# 2. SCT for each sample (非常关键)
+seurat.list <- lapply(seurat.list, function(x) {
+  SCTransform(x, vars.to.regress = "percent.mt", verbose = FALSE)
+})
+
+# 3. Feature selection
+features <- SelectIntegrationFeatures(seurat.list)
+
+# 4. Prep
+seurat.list <- PrepSCTIntegration(
+  object.list = seurat.list,
+  anchor.features = features
+)
+
+# 5. Find anchors
+anchors <- FindIntegrationAnchors(
+  seurat.list,
+  normalization.method = "SCT",
+  anchor.features = features
+)
+
+# 6. Integrate
+seurat.integrated <- IntegrateData(
+  anchorset = anchors,
+  normalization.method = "SCT"
+)
+
+# 7. Important：set default assay
+DefaultAssay(seurat.integrated) <- "integrated"
+
+# 8. PCA
+seurat.integrated <- RunPCA(seurat.integrated, verbose = FALSE)
+```
+
+### 2.2.1 选择主成分数量
+
+```{r}
+# integrated.cca 不是传统的 PCA 结果，它没有肘部图（Elbow Plot）或方差解释百分比可以参考
+
+# 整合后PCA降维
+DefaultAssay(seurat.integrated) <- "integrated"
+seurat.integrated <- RunPCA(seurat.integrated)
+
+# reduction = "pca",
+seurat.integrated <- RunUMAP(seurat.integrated, dims = 1:30)
+seurat.integrated <- RunTSNE(seurat.integrated, dims = 1:30)
+
+
+stdev <- Seurat::Stdev(seurat.integrated, reduction = "pca")
+pct <- stdev / sum(stdev) * 100
+cumu <- cumsum(pct)
+pc_cumu_limit <- min(which(cumu > 98 & pct < 5), na.rm = TRUE)
+diff_pct <- pct[1:(length(pct) - 1)] - pct[2:length(pct)]
+pc_elbow_rule <- which(diff_pct > 0.1)[1] + 1
+if (is.na(pc_elbow_rule)) {
+  pc_elbow_rule <- length(pct)
+}
+pc.use <- min(pc_cumu_limit, pc_elbow_rule, na.rm = TRUE)
+
+print(paste("SCT 流程下，推荐使用的 PC 数量为:", pc.use))
+
+Seurat::ElbowPlot(seurat.integrated, ndims = length(stdev)) +
+  ggplot2::geom_vline(
+    xintercept = pc.use,
+    color = "red",
+    linetype = "dashed",
+    size = 1
+  ) +
+  ggplot2::labs(title = paste0("SCT 流程 PCA 肘点分析，推荐维度: ", pc.use))
+
+
+ElbowPlot(seurat.obj, ndims = 50)
+```
+
+
+
+# 3 聚类与降维可视化
+
+## 3.1 不同分辨率下的聚类比较
+```{r}
+#聚类与降维可视化
+#设置PC
+pcs = 1:30
+DefaultAssay(seurat.obj)
+# 降维
+#======================
+# 运行 UMAP
+# UMAP 必须使用 FindNeighbors 时的 reduction 和 dims
+seurat.obj <- RunUMAP(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = pcs,
+  reduction.name = "umap.cca"
+)
+# 运行 t-SNE
+seurat.obj <- RunTSNE(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = pcs,
+  reduction.name = "tsne.cca"
+)
+pdf(file = "figures/umap.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "umap.cca", group.by = "orig.ident")
+dev.off()
+pdf(file = "figures/tsne.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "tsne.cca", group.by = "orig.ident")
+dev.off()
+pdf(file = "figures/tsne_fromall.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "tsne", group.by = "orig.ident")
+dev.off()
+# 聚类
+#======================
+#resolution可能需要多次调整，根据细胞注释的情况
+
+# 1. 寻找最近邻居 (FindNeighbors)
+# 注意：dims = 1:30 是起始尝试值
+seurat.obj <- FindNeighbors(
+  seurat.obj,
+  reduction = "integrated.cca",
+  dims = pcs
+)
+
+# graph.name = "RNA_nn" "RNA_snn"
+
+# 2. 聚类 (FindClusters)
+# resolution (分辨率) 影响聚类的细致程度，1.2 比较细致，可根据需求调整 (如 0.5 - 1.0)
+# FindClusters 依赖于 FindNeighbors 的结果，它不需要您再次指定降维方法 (reduction) 或维度 (dims)
+
+resolutions_to_test <- seq(0.6, 1.6, by = 0.2)
+
+# 确保 FindNeighbors 已经运行，且 reduction = "integrated.cca"
+# 如果之前没有运行，请先运行
+# seurat.obj <- FindNeighbors(seurat.obj, reduction = "integrated.cca", dims = 1:30)
+
+# 2. 一次性运行 FindClusters
+# 确保在运行 FindNeighbors 时使用了正确的 reduction 和 dims
+seurat.obj <- FindClusters(
+  seurat.obj,
+  resolution = resolutions_to_test, # 直接传入向量
+)
+
+# 3. 运行 clustree
+# 注意：FindClusters 自动生成的列名将是类似 "RNA_snn_res.0.6"
+pdf(file = "figures/mac_clustree_resolution.pdf", width = 6, height = 8)
+clustree(
+  seurat.obj,
+  # 自动生成的列名前缀是 graph.name 的值 + "_res."
+  prefix = "SCT_snn_res."
+)
+dev.off()
+
+prefix = "SCT_snn_res."
+# 检查新的聚类结果列是否已添加
+print("已生成的新聚类结果列:")
+print(names(seurat.obj2@meta.data)[grep(
+  "SCT_snn_res.",
+  names(seurat.obj2@meta.data)
+)])
+
+# 可视化分辨率的结果
+plot_list <- list()
+
+for (res in resolutions_to_test) {
+  cluster_column <- paste0("SCT_snn_res.", res)
+
+  # 打印当前分辨率的聚类数量
+  cat(paste0(
+    "分辨率 ",
+    res,
+    ": 聚类数量 = ",
+    length(levels(seurat.obj@meta.data[[cluster_column]])),
+    "\n"
+  ))
+
+  # 生成 UMAP 图
+  p <- DimPlot(
+    seurat.obj,
+    # reduction = "umap.cca",
+    reduction = "tsne",
+    group.by = cluster_column,
+    label = TRUE,
+    repel = TRUE
+  ) +
+    ggtitle(paste("Resolution =", res))
+
+  plot_list[[as.character(res)]] <- p
+}
+
+# 使用 cowplot 或 patchwork 来并排显示图表
+# 假设您已安装 patchwork 包
+library(patchwork)
+
+combined_plot <- wrap_plots(plot_list, nrow = 3) # 或 ncol = 4, 看你的喜好
+
+pdf(
+  file = "figures/mac_resolution_comparison_tsne.pdf",
+  width = 10,
+  height = 15
+)
+print(combined_plot)
+dev.off()
+```
+
+## 3.2 选择分辨率聚类结果降维展示
+
+```{r}
+#mac 1.2
+# 不带 resolution 的 seurat_clusters → 指向你最后一个 resolution 的结果（默认）
+Idents(seurat.obj) <- seurat.obj$SCT_snn_res.1.2
+seurat.obj$seurat_clusters <- Idents(seurat.obj)
+
+table(seurat.obj$seurat_clusters)
+str(seurat.obj2$RNA_snn_res.0.6)
+
+# 按自然顺序排序
+seurat.obj$seurat_clusters <- factor(
+  seurat.obj$seurat_clusters,
+  levels = sort(as.numeric(levels(seurat.obj$seurat_clusters)))
+)
+Idents(seurat.obj) <- seurat.obj$seurat_clusters
+
+Idents(seurat.obj)
+seurat.obj$seurat_clusters
+
+seurat.obj2$seurat_clusters
+
+# 查看当前聚类结果的簇数量
+n_clusters <- length(levels(seurat.obj2$seurat_clusters))
+print(paste("当前聚类结果有：", n_clusters, "个簇。"))
+
+#======================
+#可视化聚类结果
+
+seurat.obj <- RunTSNE(seurat.obj, dims = pcs, reduction = "pca")
+
+
+# Idents(seurat.obj)
+# 默认分组
+# group.by = "seurat_clusters"
+pdf(file = "figures/mac_umap_res1.2.pdf", width = 7, height = 6)
+DimPlot(
+  seurat.obj,
+  reduction = "umap.cca",
+  label = T,
+  group.by = "seurat_clusters"
+)
+dev.off()
+
+pdf(file = "figures/umap_orig.pdf", width = 7, height = 6)
+DimPlot(seurat.obj2, reduction = "umap.cca", label = F, group.by = "orig.ident")
+DimPlot(seurat.obj, reduction = "umap", label = F, group.by = "orig.ident")
+DimPlot(seurat.obj, reduction = "tsne", label = T, group.by = "orig.ident")
+dev.off()
+
+pdf(file = "figures/tsne.pdf", width = 7, height = 6)
+DimPlot(seurat.obj, reduction = "tsne.cca", label = T)
+dev.off()
+
+pdf(file = "figures/tsne_orig.pdf", width = 7, height = 6)
+DimPlot(seurat.obj2, reduction = "tsne.cca", label = F, group.by = "orig.ident")
+DimPlot(seurat.obj, reduction = "tsne", label = F, group.by = "orig.ident")
+dev.off()
+# 观察：如果颜色（批次）在每个簇中均匀分散，则整合效果良好。
+# 如果 UMAP 图被单一颜色分割成几大块，则整合效果不佳。
+
+# 查看当前聚类结果的簇数量
+n_clusters <- length(levels(seurat.obj$seurat_clusters))
+print(paste("当前聚类结果有：", n_clusters, "个簇。"))
+
+# 查看每个簇的细胞数量分布
+table(seurat.obj2$seurat_clusters)
+
+
+# 2. 可选：绘制柱状图，量化每个簇的批次分布
+table(seurat.obj$seurat_clusters, seurat.obj$orig.ident)
+# 转化成 ggplot 可视化的形式，更加直观
+prop.table(
+  table(seurat.obj$seurat_clusters, seurat.obj$orig.ident),
+  margin = 1
+) %>%
+  as.data.frame() %>%
+  ggplot(aes(x = Var1, y = Freq, fill = Var2)) +
+  geom_bar(stat = "identity", position = "fill") +
+  labs(x = "Cluster", y = "Proportion", fill = "Batch") +
+  ggtitle("各簇中批次的比例分布") +
+  theme_bw()
+
+# 观察：如果每个簇（x轴）的颜色（批次）分布接近，说明整合得很好。
+```
+
+
+```{r}
+# 保存聚类后的 Seurat 对象
+saveRDS(
+  seurat.obj,
+  "dataprogressed/2_seurat.obj.cluster.rds"
+)
+```
+
+
+## 3.3 recall
+
+```{r}
+library(recall)
+library(presto)
+library(future)
+
+# 确定你的机器有多少可用核心
+# max_cores <- future::availableCores()
+
+# 设定你想要使用的核心数，例如 8 个。
+# 建议不要使用全部核心，以免系统卡顿。
+num_cores_to_use <- 8
+
+# 设定并行策略为 'multisession' 或 'multicore'
+# 'multisession' 适用于所有操作系统；'multicore' 适用于 Linux/macOS
+plan("multisession", workers = num_cores_to_use)
+
+# 确认设置成功
+message(paste(
+  "Current future plan set to use",
+  future::nbrOfWorkers(),
+  "cores."
+))
+
+# 恢复
+plan("sequential")
+
+# FindClustersRecall替换FindClusters函数
+# recall
+seurat_recall <- FindClustersRecall(
+  seurat.obj2,
+  resolution_start = 0.6,
+  reduction_percentage = 0.2,
+  num_clusters_start = 20,
+  dims = 1:10, # KNN使用的PCA维度
+  algorithm = "louvain"
+)
+
+DefaultDimReduc(seurat.obj2)
+# DimPlot 的默认降维通常是 UMAP
+p1 <- DimPlot(seurat.obj2) + ggplot2::ggtitle(label = "Seurat cluster")
+p1 <- DimPlot(
+  seurat.obj2,
+  reduction = "umap.cca",
+  group.by = "RNA_snn_res.1.2"
+) +
+  ggplot2::ggtitle(label = "Seurat cluster")
+p2 <- DimPlot(seurat_recall) + ggplot2::ggtitle(label = "Recall cluster")
+p1 + p2
+p1
+```
+
+# 4. 细胞注释
+
+marker展示用RNA
+
+## 4.1 选择最终的聚类结果列（例如：resolution = 1.6）
+
+```{r}
+# 4. 可选：删除其他分辨率的无用列（清理 meta.data）
+colnames(seurat.obj2@meta.data)
+# 找到所有 resolution 列
+res_cols <- grep("_snn_res\\.", colnames(seurat.obj@meta.data), value = TRUE)
+
+# 要保留的分辨率（1.2）
+res_keep <- "SCT_snn_res.1.2" # 如果是 integrated_snn_res.1.2，请改成对应名字
+
+# 需要删除的列：全部 resolution - 保留的
+res_remove <- setdiff(res_cols, res_keep)
+
+# 删除
+seurat.obj@meta.data <- seurat.obj@meta.data[,
+  !colnames(seurat.obj@meta.data) %in% res_remove
+]
+```
+
+## 4.2 寻找标记基因
+
+```{r}
+# 确保使用 RNA Assay 的数据（默认 LogNormalize 或 SCT 的残留）
+DefaultAssay(seurat.obj2) <- "RNA"
+
+
+# 运行 FindAllMarkers
+# 建议先运行一次，找出能区分大类的 Top Markers
+all_markers_final <- FindAllMarkers(
+  seurat.obj2,
+  only.pos = TRUE,
+  min.pct = 0.25, # 至少在 25% 的细胞中表达
+  logfc.threshold = 0.25, # 对数倍数变化阈值
+  verbose = FALSE
+)
+write.csv(
+  all_markers_final,
+  file = "dataprogressed/AllMarkers_seurat_clusters_res0.6.csv",
+  row.names = FALSE
+)
+#如果只输入一个ident，则与其他所有细胞进行比较
+# FindMarkers(seurat.obj, ident.1 = "1", ident.2 = "5")
+library(dplyr)
+# 查看每个簇的 Top 5 标记基因，用于初始注释
+top5_final <- all_markers_final %>%
+  group_by(cluster) %>%
+  slice_max(n = 10, order_by = avg_log2FC)
+
+print(top5_final)
+
+FeaturePlot(seurat.obj, features = c("MS4A1", "CD2", "NKG7", "LYZ"))
+
+
+DotPlot(
+  seurat.obj,
+  features = c(
+    'CD79A',
+    'MS4A1',
+    'CD19',
+    'CD3D',
+    'CD3E',
+    'CD3G',
+    'CD8A',
+    'CD8B',
+    'CD4',
+    'NKG7',
+    'KLRC1', #NK
+    'LYZ',
+    'CD14', #Monocyte
+    'CD163',
+    'APOE',
+    'SPP1',
+    'C1QA',
+    'MARCO',
+    'CD86', #Macrophage
+    'HLA-DPB1',
+    'CST3',
+    'HLA-DRB1',
+    'HLA-DQB1', #DC
+    'PECAM1',
+    'CLDN5',
+    'CD34',
+    'ANGPT2',
+    'VWF', #Endothelial cell
+    'DCN',
+    'OGN',
+    'COL1A1', #Fibroblast
+    'PDGFRB',
+    'MYC',
+    'TRPC6', #Other stromal cells
+    'KRT18',
+    'KRT19',
+    'EPCAM',
+    'CD24',
+    'PAX8',
+    'FOLR1', #Epithelial(Tumor) cell
+    'MMP2',
+    'MKI67',
+    'CDK1' #Proliferative
+  )
+) +
+  theme_bw() +
+  theme(
+    axis.title.x = element_text(
+      family = "Times",
+      size = 16,
+      color = "black",
+      vjust = -1
+    ), # 调整x轴标题
+    axis.title.y = element_text(
+      family = "Times",
+      size = 16,
+      color = "black",
+      angle = 90,
+      vjust = 1
+    ), # 调整y轴标题
+    legend.title = element_text(family = "Times", size = 14), # 调整标签标题
+    axis.text.x = element_text(
+      family = "Times",
+      size = 12,
+      color = "black",
+      angle = 90,
+      hjust = 1
+    ), # 调整x轴
+    axis.text.y = element_text(
+      family = "Times",
+      size = 12,
+      color = "black",
+      angle = 90,
+      hjust = 1
+    ) # 调整y轴
+  )
+```
+
+
+```{r}
+head(seurat.obj$Marker1)
+markers_to_plot <- unique(as.character(seurat.obj$Marker1))
+markers_to_plot <- markers_to_plot[!is.na(markers_to_plot)] # 去除 NA
+
+markers_to_plot <- c(
+  "EPCAM",
+  "HLA-DRA",
+  "MKI67",
+  "CD163",
+  "VWF",
+  "CD86",
+  "COL1A2"
+)
+DotPlot(seurat.obj2, features = markers_to_plot) +
+  RotatedAxis() +
+  ggtitle("Expression of genes from 'Marker1' column")
+```
+
+## 4.3 T细胞亚群注释示例
+### 4.3.1 人工
+```{r}
+
+# 定义基因集
+naive.genes <- c("CCR7", "TCF7", "IL7R", "LEF1", "SELL")
+eff.genes <- c("GZMB", "GZMH", "PRF1", "NKG7")
+gzk.genes <- c("GZMK", "MALAT1", "IL7R")
+tpex.genes <- c("TCF7", "IL7R", "LEF1", "CCR7")
+tex.genes <- c("PDCD1", "CTLA4", "LAG3", "TIGIT", "TOX", "CXCL13")
+trm.genes <- c("CD69", "ITGAE", "CXCR6", "ZNF683", "XCL1")
+cd4.genes <- c("CD4", "IL7R", "CCR7", "TCF7", "LTB", "CXCR4", "CXCL13")
+cd8.genes <- c("CD8A", "GZMB", "PRF1", "NKG7", "CSF1", "CST7", "IL32")
+treg.genes <- c("FOXP3", "IL2RA", "CTLA4")
+exhaustion.genes <- c("PDCD1", "LAG3", "HAVCR2", "TOX")
+
+0,1,4,6 CD4
+2,3,7 CD8
+cd4.genes <- c("IL7R","TCF7L2","TCF7L1","CXCR4","CCR7","CD4","CD3D","CD3E","PDCD1")
+cd8.genes <- c("NKG7","IL32")
+T.genes <- c("IL7R","CD4","CD8A","CD8B","FOXP3","IL2RA")
+
+library(patchwork)
+library(Seurat)
+DotPlot(seurat.obj2, features ="CD4") + RotatedAxis()
+DotPlot(seurat.obj2, features ="CD8A") + RotatedAxis()
+DotPlot(seurat.obj2, features ="IL2RA") + RotatedAxis()
+
+FeaturePlot(seurat.obj2, features = "IL7R",reduction = "umap.cca")
+FeaturePlot(seurat.obj2, features =T.genes, reduction = "umap.cca")
+
+
+
+library(devtools)
+library(ggplot2)
+
+DimPlot(
+  seurat.obj2,
+  group.by = "seurat_clusters",
+  label = TRUE,
+  reduction = "tsne.cca"
+)
+
+FeaturePlot(seurat.obj2, features = cd4.genes, reduction = "umap.cca")
+FeaturePlot(seurat.obj2, features = cd4.genes, reduction = "tsne")
+FeaturePlot(seurat.obj2, features = cd8.genes, reduction = "umap.cca")
+
+
+
+# 计算分数
+Tcells <- AddModuleScore(
+  Tcells,
+  features = list(naive.genes),
+  name = "Naive_Score"
+)
+Tcells <- AddModuleScore(Tcells, features = list(eff.genes), name = "Eff_Score")
+Tcells <- AddModuleScore(
+  Tcells,
+  features = list(gzk.genes),
+  name = "GZMK_Score"
+)
+Tcells <- AddModuleScore(
+  Tcells,
+  features = list(tpex.genes),
+  name = "TPEX_Score"
+)
+Tcells <- AddModuleScore(Tcells, features = list(tex.genes), name = "TEX_Score")
+Tcells <- AddModuleScore(Tcells, features = list(trm.genes), name = "TRM_Score")
+
+VlnPlot(
+  Tcells,
+  features = c(
+    "Naive_Score1",
+    "Eff_Score1",
+    "TPEX_Score1",
+    "TEX_Score1",
+    "TRM_Score1"
+  )
+)
+
+T_markers <- FindAllMarkers(
+  Tcells,
+  only.pos = TRUE,
+  min.pct = 0.25,
+  logfc.threshold = 0.25
+)
+T_markers %>% group_by(cluster) %>% top_n(10, avg_log2FC)
+
+
+Tcells$Tcell_subtype <- "Unknown"
+
+# naive clusters
+Tcells$Tcell_subtype[Tcells$seurat_clusters %in% c(0, 3)] <- "Naive/Tcm"
+
+# effector
+Tcells$Tcell_subtype[Tcells$seurat_clusters %in% c(1)] <- "Effector_CD8"
+
+# GZMK+
+Tcells$Tcell_subtype[
+  Tcells$seurat_clusters %in% c(2)
+] <- "GZMK_Memory_precursor"
+
+# Tpex
+Tcells$Tcell_subtype[Tcells$seurat_clusters %in% c(4)] <- "TPEX"
+
+# terminal Tex
+Tcells$Tcell_subtype[Tcells$seurat_clusters %in% c(5)] <- "TEX_terminal"
+
+# Trm
+Tcells$Tcell_subtype[Tcells$seurat_clusters %in% c(6)] <- "TRM"
+
+DimPlot(Tcells, group.by = "Tcell_subtype", label = TRUE, reduction = "umap")
+
+
+DotPlot(
+  Tcells,
+  features = list(
+    Naive = naive.genes,
+    Effector = eff.genes,
+    GZMK = gzk.genes,
+    TPEX = tpex.genes,
+    TEX = tex.genes,
+    TRM = trm.genes
+  )
+) +
+  RotatedAxis()
+
+```
+
+### 4.3.2 singleR
+
+```{r}
+BiocManager::install("celldex")
+library(SingleR)
+# 获取表达矩阵
+expr.matrix <- GetAssayData(seurat.obj2, assay = "RNA", slot = "data")
+# 准备参考数据集
+# 这里以Human Primary Cell Atlas为例
+ref.data <- celldex::HumanPrimaryCellAtlasData()
+# 运行SingleR进行注释
+singleR.results <- SingleR(
+  test = expr.matrix,
+  ref = ref.data,
+  labels = ref.data$label.main
+)
+# 将注释结果添加到Seurat对象的meta.data中
+seurat.obj2$SingleR_labels <- singleR.results$pruned.labels
+# 可视化注释结果
+DimPlot(
+  seurat.obj2,
+  group.by = "SingleR_labels",
+  reduction = "umap.cca",
+  label = TRUE
+)
+```
+
+### 4.3.3 标注Celltype
+```{r}
+
+0,1,4,6 CD4
+2,3,7 CD8
+t <- c("PTPRC","CD3D","CD3E","PDCD1")
+cd4.genes <- c("CD4","IL7R","TCF7L2","TCF7L1","CXCR4","CCR7","LTB")
+cd8.genes <- c("CD8A","CD8B","GZMB","NKG7","IL32","CST7","PRF1")
+treg <- c("FOXP3","IL2RA")
+markers_to_plot <- c(t,cd4.genes,cd8.genes)
+
+pdf(file = "figures/all_markers_feature.pdf", width = 15, height = 10)
+FeaturePlot(seurat.obj2, features = markers_to_plot, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.6,reduction = "umap.cca")
+dev.off()
+
+pdf(file = "figures/all_markers_dot.pdf", width = 10, height = 10)
+DotPlot(seurat.obj2, features =markers_to_plot) + RotatedAxis()
+dev.off()
+
+
+DotPlot(seurat.obj2, features =c("IL7R","CXCR4","NKG7","IL32")) + RotatedAxis()
+
+pdf(file = "figures/all_markers_violin.pdf", width = 16, height = 10)
+VlnPlot(seurat.obj2, features = markers_to_plot,pt.size = 0)
+dev.off()
+
+seurat.obj2$CellType <- "Unknown"
+# CD4 T cells
+seurat.obj2$CellType[seurat.obj2$seurat_clusters %in% c(0,1,4,6)] <- "CD4 T cells"
+# CD8 T cells
+seurat.obj2$CellType[seurat.obj2$seurat_clusters %in% c(2,3,5,7)] <- "CD8 T cells"
+pdf(file = "figures/T_celltype.pdf", width = 7, height = 6)
+DimPlot(seurat.obj2, group.by = "CellType", reduction = "umap.cca", label = TRUE)
+dev.off()
+
+
+saveRDS(
+  seurat.obj2,
+  "dataprogressed/T.celltype.final.rds"
+)
+
+
+
+
+```
+
+### 4.3.4 DotPlot 绘制细胞类型标志基因热图
+```{r}
+#==========================
+# 定义图中的细胞类型顺序（行）
+# 确保这些名称与您 Seurat 对象中 metadata 字段 (e.g., 'cell_type') 的分类完全一致
+# cell_type_order <- c(
+#     "Myeloid", "Mast", "Plassma", "B", "T",
+#     "Epithelial", "Endo", "Fibro"
+# )
+library(dplyr)
+cell_type_order <- seurat.obj2$CellType %>% unique() %>% sort()
+
+#===========================
+# 定义图中的标志基因（列）
+# 这是您在图片中看到的 Marker Genes
+maekers_to_plot
+
+# 确保 cell_type 字段是 Factor，并设置好顺序
+seurat.obj2$CellType <- factor(seurat.obj2$CellType, levels = cell_type_order)
+# 将 cell_type 设置为默认的身份 (Ident)
+Idents(seurat.obj2) <- "CellType"
+```
+
+
+### DotPlot 绘制细胞类型标志基因热图
+```{r}
+library(ggplot2)
+library(Seurat)
+library(RColorBrewer)
+DotPlot(
+  object = seurat.obj2,
+  features = markers_to_plot,
+  dot.scale = 15,
+  col.min = 0,
+  col.max = 1.0
+) +
+  # 使用 breaks 指定只显示 0, 0.5, 1
+  # limits 确保范围严格锁定在 0 到 1
+  scale_colour_gradientn(
+    colours = rev(brewer.pal(n = 11, name = "Spectral")),
+    breaks = c(0, 0.5, 1.0),
+    labels = c("0.0", "0.5", "1.0"),
+    limits = c(0, 1.0)
+  ) +
+  # 进一步优化图例的外观（可选，使其更像原图的长条状）
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.line = element_blank(),
+    legend.position = "right" # 或者根据需要改为 "bottom"
+  ) +
+  labs(
+    size = "Fraction of cells\nin group (%)",
+    color = "Mean expression\nin group"
+  )
+```
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# 1. 准备分组对应表
+gene_groups <- data.frame(
+  features = markers_to_plot,
+  cell_group = c(rep("T Cells", 4), rep("CD4+", 7), rep("CD8+", 7))
+)
+
+# 2. 生成基础 DotPlot 对象
+p <- DotPlot(
+  object = seurat.obj2,
+  features = markers_to_plot,
+  dot.scale = 15,
+  col.min = 0,
+  col.max = 1.0
+)
+
+# 【核心修正】注入数据并锁定因子顺序
+p$data <- p$data %>%
+  left_join(gene_groups, by = c("features.plot" = "features")) %>%
+  mutate(
+    # 这一步至关重要：锁定基因在横轴上的物理顺序
+    features.plot = factor(features.plot, levels = markers_to_plot),
+    # 这一步锁定分面（上方标签）的显示顺序
+    cell_group = factor(cell_group, levels = c("T Cells", "CD4+", "CD8+"))
+  )
+
+# 3. 绘图
+p_faceted <- p +
+  scale_colour_gradientn(
+    colours = rev(RColorBrewer::brewer.pal(n = 11, name = "Spectral")),
+    breaks = c(0, 0.5, 1.0),
+    labels = c("0.0", "0.5", "1.0"),
+    limits = c(0, 1.0)
+  ) +
+  # 此时直接使用已经排好序的 cell_group
+  facet_grid(~cell_group, scales = "free_x", space = "free_x") +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    strip.background = element_rect(fill = "grey90", color = "white"),
+    strip.text = element_text(face = "bold"),
+    panel.spacing = unit(0.2, "lines"), # 稍微给点间距，区分开细胞类型
+    axis.title = element_blank(),
+    legend.position = "right"
+  )
+
+pdf(file = "figures/dotplot_celltype_marker.pdf", width = 10, height = 6)
+print(p_faceted)
+dev.off()
+```
+
+
+## 4.4 巨噬细胞亚群注释示例
+## 4.4.1 marker
+```{r}
+M1_TAM <- c(
+  "IL1B",
+  "TNF",
+  "IL6",
+  "CXCL9",
+  "CXCL10",
+  "CXCL11",
+  "STAT1",
+  "IRF1",
+  "CD80",
+  "CD86",
+  "HLA-DRA",
+  "HLA-DRB1"
+)
+M2_TAM <- c(
+  "CD163",
+  "MRC1",
+  "MSR1",
+  "IL10",
+  "TGFB1",
+  "CCL17",
+  "CCL18",
+  "CCL22",
+  "VSIG4",
+  "MARCO",
+  "FN1"
+)
+C1QC_TAM <- c(
+  "C1QA",
+  "C1QB",
+  "C1QC",
+  "APOE",
+  "TREM2",
+  "LILRB1",
+  "LILRB2"
+)
+SPP1_TAM <- c(
+  "SPP1",
+  "LGALS3",
+  "CTSD",
+  "CTSB",
+  "FN1",
+  "VCAN",
+  "CHI3L1"
+)
+DotPlot(seurat.obj, features = M2_TAM) + RotatedAxis()
+DotPlot(seurat.obj, features = M1_TAM) + RotatedAxis()
+DotPlot(seurat.obj, features = C1QC_TAM) + RotatedAxis()
+DotPlot(seurat.obj, features = SPP1_TAM) + RotatedAxis()
+```
+
+
+## 4.4.2计算module
+
+```{r}
+library(Seurat)
+mac <- seurat.obj
+
+mac <- AddModuleScore(
+  object = mac,
+  features = list(M1_TAM),
+  name = "M1_TAM",
+  layer = "data"
+)
+
+mac <- AddModuleScore(
+  object = mac,
+  features = list(M2_TAM),
+  name = "M2_TAM",
+  layer = "data"
+)
+
+mac <- AddModuleScore(
+  object = mac,
+  features = list(C1QC_TAM),
+  name = "C1QC_TAM",
+  layer = "data"
+)
+
+mac <- AddModuleScore(
+  object = mac,
+  features = list(SPP1_TAM),
+  name = "SPP1_TAM",
+  layer = "data"
+)
+FeaturePlot(
+  mac,
+  features = c("M1_TAM1", "M2_TAM1", "C1QC_TAM1", "SPP1_TAM1"),
+  ncol = 2,
+  order = TRUE
+)
+library(dplyr)
+
+avg.score <- mac@meta.data %>%
+  group_by(seurat_clusters) %>%
+  summarise(
+    M1 = mean(M1_TAM1),
+    M2 = mean(M2_TAM1),
+    C1QC = mean(C1QC_TAM1),
+    SPP1 = mean(SPP1_TAM1)
+  )
+
+avg.score
+```
+
+## 4.4.3 注释细胞类型
+
+```{r}
+#细胞级别注释
+# mac$TAM_type <- "Intermediate_TAM"
+
+# mac$TAM_type[
+#   mac$SPP1_TAM1 > mac$M1_TAM1 &
+#   mac$SPP1_TAM1 > mac$M2_TAM1
+# ] <- "SPP1+ TAM"
+
+# mac$TAM_type[
+#   mac$M1_TAM1 > mac$SPP1_TAM1 &
+#   mac$M1_TAM1 > mac$M2_TAM1
+# ] <- "Inflammatory TAM"
+
+# cluster级别注释
+cluster.score <- mac@meta.data %>%
+  group_by(seurat_clusters) %>%
+  summarise(
+    SPP1 = mean(SPP1_TAM1),
+    M1 = mean(M1_TAM1),
+    M2 = mean(M2_TAM1),
+    n_cells = n()
+  )
+
+
+cluster.score$TAM_type <- "Intermediate_TAM"
+
+cluster.score$TAM_type[
+  cluster.score$SPP1 > cluster.score$M1 &
+    cluster.score$SPP1 > cluster.score$M2
+] <- "SPP1+ TAM"
+
+cluster.score$TAM_type[
+  cluster.score$M1 > cluster.score$SPP1 &
+    cluster.score$M1 > cluster.score$M2
+] <- "Inflammatory TAM"
+
+
+cluster2type <- cluster.score$TAM_type
+names(cluster2type) <- cluster.score$seurat_clusters
+
+mac$TAM_type <- cluster2type[
+  as.character(mac$seurat_clusters)
+] |>
+  unname()
+
+Idents(mac) <- mac$seurat_clusters
+
+
+library(openxlsx)
+write.xlsx(
+  as.data.frame(mac@meta.data),
+  file = "dataprogressed/macrophage_TAM_type_annotation.xlsx",
+  rowNames = TRUE
+)
+pdf(file = "figures/mac_TAM_type.pdf", width = 8, height = 6)
+DimPlot(mac, group.by = "TAM_type", label = TRUE)
+dev.off()
+
+
+saveRDS(
+  seurat.obj,
+  "dataprogressed/mac.celltype.final.rds"
+)
+```
+
+## 4.4.4 绘制细胞热图
+
+```{r}
+cell_type_order <- seurat.obj$TAM_type %>% unique() %>% sort()
+seurat.obj$TAM_type <- NA
+seurat.obj$TAM_type <- mac$TAM_type
+DimPlot(seurat.obj, group.by = "TAM_type", label = TRUE)
+
+markers_to_plot <- c(
+  "IL1B",
+  "CXCL10",
+  "HLA-DRA",
+  "CD163",
+  "MRC1",
+  "IL10",
+  "SPP1",
+  "LGALS3"
+)
+
+# 确保 cell_type 字段是 Factor，并设置好顺序
+seurat.obj$TAM_type <- factor(seurat.obj$TAM_type, levels = cell_type_order)
+# 将 cell_type 设置为默认的身份 (Ident)
+Idents(seurat.obj) <- "TAM_type"
+
+
+DotPlot(
+  mac,
+  features = c(
+    "IL1B",
+    "CXCL10",
+    "HLA-DRA",
+    "CD163",
+    "MRC1",
+    "IL10",
+    "SPP1",
+    "LGALS3"
+  )
+) +
+  RotatedAxis()
+```
+
+```{r}
+library(ggplot2)
+library(Seurat)
+library(RColorBrewer)
+DotPlot(
+  object = seurat.obj,
+  features = markers_to_plot,
+  dot.scale = 15,
+  col.min = 0,
+  col.max = 1.0
+) +
+  # 使用 breaks 指定只显示 0, 0.5, 1
+  # limits 确保范围严格锁定在 0 到 1
+  scale_colour_gradientn(
+    colours = rev(brewer.pal(n = 11, name = "Spectral")),
+    breaks = c(0, 0.5, 1.0),
+    labels = c("0.0", "0.5", "1.0"),
+    limits = c(0, 1.0)
+  ) +
+  # 进一步优化图例的外观（可选，使其更像原图的长条状）
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    axis.title = element_blank(),
+    axis.ticks = element_blank(),
+    axis.line = element_blank(),
+    legend.position = "right" # 或者根据需要改为 "bottom"
+  ) +
+  labs(
+    size = "Fraction of cells\nin group (%)",
+    color = "Mean expression\nin group"
+  )
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# 1. 准备分组对应表
+gene_groups <- data.frame(
+  features = markers_to_plot,
+  cell_group = c(rep("M1_TAM", 3), rep("M2_TAM", 3), rep("SPP1+ TAM", 2))
+)
+
+# 2. 生成基础 DotPlot 对象
+p <- DotPlot(
+  object = seurat.obj,
+  features = markers_to_plot,
+  dot.scale = 15,
+  col.min = 0,
+  col.max = 1.0
+)
+
+# 【核心修正】注入数据并锁定因子顺序
+p$data <- p$data %>%
+  left_join(gene_groups, by = c("features.plot" = "features")) %>%
+  mutate(
+    # 这一步至关重要：锁定基因在横轴上的物理顺序
+    features.plot = factor(features.plot, levels = markers_to_plot),
+    # 这一步锁定分面（上方标签）的显示顺序
+    cell_group = factor(cell_group, levels = c("M1_TAM", "M2_TAM", "SPP1+ TAM"))
+  )
+
+# 3. 绘图
+p_faceted <- p +
+  scale_colour_gradientn(
+    colours = rev(RColorBrewer::brewer.pal(n = 11, name = "Spectral")),
+    breaks = c(0, 0.5, 1.0),
+    labels = c("0.0", "0.5", "1.0"),
+    limits = c(0, 1.0)
+  ) +
+  # 此时直接使用已经排好序的 cell_group
+  facet_grid(~cell_group, scales = "free_x", space = "free_x") +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    strip.background = element_rect(fill = "grey90", color = "white"),
+    strip.text = element_text(face = "bold"),
+    panel.spacing = unit(0.2, "lines"), # 稍微给点间距，区分开细胞类型
+    axis.title = element_blank(),
+    legend.position = "right"
+  )
+
+pdf(file = "figures/mac_dotplot_celltype_marker.pdf", width = 10, height = 6)
+print(p_faceted)
+dev.off()
+```
+
+
+# marker气泡图展示
+
+```{r}
+library(scop)
+library(thisplot)
+
+data(pancreas_sub)
+pancreas_sub <- NormalizeData(pancreas_sub)
+head(pancreas_sub@meta.data)
+print(pancreas_sub)
+
+# 检查 group.by 列是否存在
+group_col <- "SubCellType"
+
+# 指定基因列表（确保基因名存在于对象）
+features <- c(
+  "Sox9",
+  "Anxa2",
+  "Neurog3",
+  "Hes6",
+  "Fev",
+  "Neurod1",
+  "Rbp4",
+  "Pyy",
+  "Ins1",
+  "Gcg",
+  "Sst",
+  "Ghrl"
+)
+# present <- features %in% rownames(pancreas_sub)
+show_palettes()
+
+# 生成分组热图
+ht <- GroupHeatmap(
+  srt = pancreas_sub,
+  features = features,
+  group.by = c(group_col),
+  heatmap_palette = "RdBu", #YlOrRd
+  # cell_annotation_palette = c("Paired","Paired"),
+  cell_annotation_palette = c("Dark2", "Paired", "Paired"),
+  row_names_side = "left",
+  add_dot = TRUE,
+  add_reticle = TRUE
+)
+
+# 打印并保存图形（可选）
+print(ht$plot)
+```
+
+
+# 基因共表达
+```{r}
+FeatureDimPlot(
+  srt = pancreas_sub,
+  features = c("Sox9", "Neurog3", "Fev", "Rbp4"),
+  compare_features = TRUE,
+  label = TRUE,
+  label_insitu = TRUE,
+  reduction = "UMAP",
+  theme_use = "theme_blank",
+  pt.size = 2
+)
+
+names(pancreas_sub@reductions)
+```
+
+# 差异分析火山图展示
+```{r}
+pancreas_sub <- RunDEtest(
+  srt = pancreas_sub,
+  group_by = "CellType",
+  fc.threshold = 1,
+  only.pos = FALSE
+)
+VolcanoPlot(
+  srt = pancreas_sub,
+  group_by = "CellType"
+)
+```
+
+# 5. 细胞数量在免疫分组下差异
+```{r}
+table(seurat.obj$orig.ident, seurat.obj$Immune)
+pdf(file = "figures/dim_mac_immunegroup.pdf", width = 10, height = 6)
+DimPlot(
+  seurat.obj,
+  group.by = "Immune",
+  split.by = "Immune",
+  reduction = "umap.cca"
+)
+dev.off()
+
+
+library(dplyr)
+
+prop_table <- seurat.obj@meta.data %>%
+  group_by(orig.ident, TAM_type) %>% # celltype 是你注释列，如 "CD4","CD8"
+  summarise(n = n()) %>%
+  mutate(prop = n / sum(n))
+
+print(prop_table)
+
+
+prop_plot <- prop_table %>%
+  left_join(
+    unique(seurat.obj@meta.data[, c("orig.ident", "Immune")]),
+    by = "orig.ident"
+  )
+
+library(ggplot2)
+library(ggpubr)
+pdf(file = "figures/mac_celltype_proportion_immune.pdf", width = 10, height = 5)
+ggplot(prop_plot, aes(x = Immune, y = prop, fill = Immune)) +
+  geom_boxplot() +
+  facet_wrap(~TAM_type, scales = "free_y") +
+  stat_compare_means(method = "wilcox.test") +
+  theme_bw() +
+  theme(panel.grid = element_blank())
+dev.off()
+```
